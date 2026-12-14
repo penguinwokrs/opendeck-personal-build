@@ -254,6 +254,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Setup Deno (required by OpenDeck build.rs for builtin plugins in release)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
