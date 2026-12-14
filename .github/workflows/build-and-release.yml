@@ -23,6 +23,7 @@ jobs:
   check:
     name: Check upstream updates & rebase cleanly
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       should_build: ${{ steps.resolve.outputs.should_build }}
       fingerprint: ${{ steps.resolve.outputs.fingerprint }}
@@ -81,13 +82,18 @@ jobs:
 
           echo "Current fingerprint: $FINGERPRINT"
 
-          LAST_BODY=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')
+          LAST_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')
           SHOULD_BUILD="true"
-          if [ -n "$LAST_BODY" ] && [ "${{ inputs.force_release }}" != "true" ]; then
-            BODY=$(gh release view "$LAST_BODY" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')
+          if [ -n "$LAST_TAG" ] && [ "${{ inputs.force_release }}" != "true" ]; then
+            BODY=$(gh release view "$LAST_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')
             if echo "$BODY" | grep -q "fingerprint: \`$FINGERPRINT\`"; then
-              echo "Latest release ($LAST_BODY) already matches fingerprint $FINGERPRINT. Skipping build."
+              echo "Latest release ($LAST_TAG) already matches fingerprint $FINGERPRINT. Skipping build."
               SHOULD_BUILD="false"
+              {
+                echo "## Upstream Sync Check — No Changes"
+                echo ""
+                echo "Latest release \`$LAST_TAG\` already matches fingerprint \`$FINGERPRINT\`. Build skipped."
+              } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
 
@@ -112,12 +118,15 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          SUMMARY_ROWS=""
           CONFLICT_REPORT=""
+          CONFLICT_COUNT=0
 
           check_rebase() {
             local key="$1"
-            local up_sha="$2"
-            local fk_sha="$3"
+            local label="$2"
+            local up_sha="$3"
+            local fk_sha="$4"
             local up_repo up_br fk_repo fk_br
             up_repo=$(jq -r ".${key}.upstream_repo" sources.json)
             up_br=$(jq -r ".${key}.upstream_branch" sources.json)
@@ -125,7 +134,7 @@ jobs:
             fk_br=$(jq -r ".${key}.fork_branch" sources.json)
 
             if [ "$up_repo" = "$fk_repo" ] && [ "$up_br" = "$fk_br" ]; then
-              echo "[$key] Tracking upstream directly; rebase check skipped."
+              SUMMARY_ROWS+="| **${label}** | \`${up_repo}@${up_sha:0:7}\` | (direct upstream) | ✅ Up to date |"$'\n'
               return 0
             fi
 
@@ -136,32 +145,68 @@ jobs:
             git -C "$dir" remote add upstream "https://github.com/${up_repo}.git"
             git -C "$dir" fetch upstream "$up_br"
 
+            local up_subject
+            up_subject=$(git -C "$dir" log -1 --format="%s" "$up_sha" | tr '|' '/')
+
             if git -C "$dir" merge-base --is-ancestor "$up_sha" HEAD; then
-              echo "[$key] Already includes upstream $up_sha cleanly."
+              SUMMARY_ROWS+="| **${label}** | \`${up_repo}@${up_sha:0:7}\` | \`${fk_repo}@${fk_br}\` (\`${fk_sha:0:7}\`) | ✅ Already includes upstream |"$'\n'
               return 0
             fi
 
-            echo "[$key] Testing ephemeral rebase onto $up_repo@$up_sha..."
-            if ! git -C "$dir" rebase "$up_sha"; then
-              local files
-              files=$(git -C "$dir" diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
-              CONFLICT_REPORT+=$'\n'"### ${key} (\`${fk_repo}@${fk_br}\` onto \`${up_repo}@${up_sha:0:7}\`)"$'\n'"Conflicting files:"$'\n'"${files}"$'\n'
+            echo "[$label] Testing ephemeral rebase onto $up_repo@$up_sha..."
+            local rebase_log="/tmp/rebase-err-${key}.log"
+            if ! git -C "$dir" rebase "$up_sha" >"$rebase_log" 2>&1; then
+              CONFLICT_COUNT=$((CONFLICT_COUNT + 1))
+              local files_list files_csv
+              files_list=$(git -C "$dir" diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
+              files_csv=$(git -C "$dir" diff --name-only --diff-filter=U | paste -sd ', ' -)
+              if [ -z "$files_csv" ]; then
+                files_csv="(see rebase log)"
+              fi
+              local log_tail
+              log_tail=$(tail -n 25 "$rebase_log")
+
+              echo "::error title=Rebase conflict in ${label} (${fk_repo}@${fk_br} onto ${up_repo}@${up_sha:0:7})::Conflicting files: ${files_csv}"
+              SUMMARY_ROWS+="| **${label}** | \`${up_repo}@${up_sha:0:7}\` | \`${fk_repo}@${fk_br}\` (\`${fk_sha:0:7}\`) | ❌ Rebase conflict (${files_csv}) |"$'\n'
+              CONFLICT_REPORT+=$'\n'"### ❌ ${label} (\`${fk_repo}@${fk_br}\` onto \`${up_repo}@${up_sha:0:7}\`)"$'\n'
+              CONFLICT_REPORT+="- **Latest upstream commit**: \`${up_sha:0:7}\` — ${up_subject}"$'\n'
+              CONFLICT_REPORT+="- **Conflicting files**:"$'\n'"${files_list}"$'\n'
+              CONFLICT_REPORT+="<details><summary>Git rebase output</summary>"$'\n\n'"\`\`\`text"$'\n'"${log_tail}"$'\n'"\`\`\`"$'\n'"</details>"$'\n'
               git -C "$dir" rebase --abort || true
             else
-              echo "[$key] Rebased cleanly onto $up_sha!"
+              SUMMARY_ROWS+="| **${label}** | \`${up_repo}@${up_sha:0:7}\` | \`${fk_repo}@${fk_br}\` (\`${fk_sha:0:7}\`) | ✅ Rebased cleanly |"$'\n'
             fi
           }
 
-          check_rebase "opendeck" "${{ steps.resolve.outputs.opendeck_upstream_sha }}" "${{ steps.resolve.outputs.opendeck_fork_sha }}"
-          check_rebase "openaction_rust" "${{ steps.resolve.outputs.rust_upstream_sha }}" "${{ steps.resolve.outputs.rust_fork_sha }}"
-          check_rebase "akp05" "${{ steps.resolve.outputs.akp05_upstream_sha }}" "${{ steps.resolve.outputs.akp05_fork_sha }}"
+          check_rebase "opendeck" "OpenDeck" "${{ steps.resolve.outputs.opendeck_upstream_sha }}" "${{ steps.resolve.outputs.opendeck_fork_sha }}"
+          check_rebase "openaction_rust" "OpenActionAPI/rust" "${{ steps.resolve.outputs.rust_upstream_sha }}" "${{ steps.resolve.outputs.rust_fork_sha }}"
+          check_rebase "akp05" "opendeck-akp05" "${{ steps.resolve.outputs.akp05_upstream_sha }}" "${{ steps.resolve.outputs.akp05_fork_sha }}"
+
+          {
+            echo "## Upstream Rebase Pre-flight Check (fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`)"
+            echo ""
+            echo "| Repository | Upstream | Custom Branch | Status |"
+            echo "| :--- | :--- | :--- | :--- |"
+            printf '%s' "$SUMMARY_ROWS"
+            if [ -n "$CONFLICT_REPORT" ]; then
+              echo ""
+              echo "## Conflict Details (${CONFLICT_COUNT} repo(s) failed)"
+              printf '%s' "$CONFLICT_REPORT"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
           gh label create "upstream-conflict" --repo "$GITHUB_REPOSITORY" --color "D93F0B" --description "Upstream main conflicts with custom patches" 2>/dev/null || true
           EXISTING_ISSUE=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "upstream-conflict" --state open --json number --jq '.[0].number // ""')
 
-          if [ -n "$CONFLICT_REPORT" ]; then
+          if [ "$CONFLICT_COUNT" -gt 0 ]; then
             BODY=$(cat <<EOF
-          Automated upstream sync detected a rebase conflict (fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`).
+          Automated upstream sync detected **${CONFLICT_COUNT} repository conflict(s)** (fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`).
+
+          **Actions Run**: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          | Repository | Upstream | Custom Branch | Status |
+          | :--- | :--- | :--- | :--- |
+          ${SUMMARY_ROWS}
           ${CONFLICT_REPORT}
           ### How to resolve locally
           \`\`\`bash
@@ -173,12 +218,12 @@ jobs:
             if [ -n "$EXISTING_ISSUE" ]; then
               gh issue comment "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$BODY"
             else
-              gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream rebase conflict detected" --label "upstream-conflict" --body "$BODY"
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream rebase conflict (${CONFLICT_COUNT} repo(s))" --label "upstream-conflict" --body "$BODY"
             fi
-            echo "Rebase conflict detected; aborting before Windows build."
+            echo "Detected ${CONFLICT_COUNT} rebase conflict(s); aborting before Windows build."
             exit 1
           elif [ -n "$EXISTING_ISSUE" ]; then
-            gh issue close "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --comment "Upstream rebase succeeded cleanly on fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`."
+            gh issue close "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --comment "Upstream rebase succeeded cleanly for all repositories on fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`."
           fi
 
   build-windows:
@@ -186,6 +231,7 @@ jobs:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-latest
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
@@ -262,7 +308,7 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Cargo registry & build artifacts
+      - name: Cache Cargo registry & per-repo build targets
         uses: actions/cache@v4
         with:
           path: |
@@ -270,76 +316,203 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
-            work/target-cache
-          key: win-cargo-${{ hashFiles('work/OpenDeck/src-tauri/Cargo.lock', 'work/opendeck-akp05/Cargo.lock', 'work/rust/Cargo.toml', 'work/opendeck-youtube-background/Cargo.toml') }}
+            work/OpenDeck/src-tauri/target
+            work/rust/target
+            work/opendeck-akp05/target
+            work/opendeck-youtube-background/target
+          key: win-cargo-v2-${{ hashFiles('work/OpenDeck/src-tauri/Cargo.lock', 'work/opendeck-akp05/Cargo.lock', 'work/rust/Cargo.toml', 'work/opendeck-youtube-background/Cargo.toml') }}
           restore-keys: |
-            win-cargo-
+            win-cargo-v2-
 
-      - name: Build OpenDeck frontend
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd work/OpenDeck
-          npm install --no-audit --no-fund
-          npm run build
-
-      - name: Test & build Rust binaries (Release)
+      - name: Test & build all 4 repositories (report all failures together)
         shell: pwsh
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}\work\target-cache
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = "Continue"
+          $ws = "${{ github.workspace }}"
+          $logDir = "$ws\build-logs"
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
-          Write-Host "=== Testing openaction (rust) ==="
-          Set-Location "${{ github.workspace }}\work\rust"
-          cargo test --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $results = @()
+          $failures = @()
 
-          Write-Host "=== Testing & building OpenDeck (release + custom-protocol) ==="
-          Set-Location "${{ github.workspace }}\work\OpenDeck\src-tauri"
-          cargo test --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --features custom-protocol
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-LoggedStep {
+            param(
+              [string]$Repo,
+              [string]$Phase,
+              [string]$WorkDir,
+              [scriptblock]$Command
+            )
+            $safeName = ($Repo + "_" + $Phase) -replace '[^a-zA-Z0-9_-]', '_'
+            $logFile = "$logDir\$safeName.log"
+            Write-Host "`n==================== [$Repo] $Phase ====================" -ForegroundColor Cyan
+            Push-Location $WorkDir
+            try {
+              & $Command 2>&1 | Tee-Object -FilePath $logFile
+              $code = $LASTEXITCODE
+            } catch {
+              $_ | Out-File -FilePath $logFile -Append -Encoding utf8
+              $code = 1
+            } finally {
+              Pop-Location
+            }
+            if ($code -ne 0) {
+              $allLines = Get-Content -LiteralPath $logFile -ErrorAction SilentlyContinue
+              $keyErrors = $allLines | Where-Object { $_ -match '(^error(\[E\d+\])?:|FAILED|panicked at|TS\d+|Error:)' } | Select-Object -First 8
+              $tail = ($allLines | Select-Object -Last 35) -join "`n"
+              $headline = if ($keyErrors) { ($keyErrors | Select-Object -First 2) -join " | " } else { "Exit code $code" }
+              $headlineClean = $headline -replace "`r|`n", " "
+              Write-Host "::error title=Failed: $Repo ($Phase)::$headlineClean"
+              return [pscustomobject]@{
+                Ok = $false
+                Repo = $Repo
+                Phase = $Phase
+                ExitCode = $code
+                Headline = $headlineClean
+                Tail = $tail
+              }
+            }
+            return [pscustomobject]@{
+              Ok = $true
+              Repo = $Repo
+              Phase = $Phase
+              ExitCode = 0
+              Headline = "OK"
+              Tail = ""
+            }
+          }
 
-          Write-Host "=== Testing & building opendeck-akp05 (release) ==="
-          Set-Location "${{ github.workspace }}\work\opendeck-akp05"
-          cargo test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 1. OpenActionAPI/rust
+          $r = Invoke-LoggedStep -Repo "OpenActionAPI/rust" -Phase "cargo test --lib" -WorkDir "$ws\work\rust" -Command {
+            cargo test --lib
+          }
+          $results += $r
+          if (-not $r.Ok) { $failures += $r }
 
-          Write-Host "=== Testing & building opendeck-youtube-background (release) ==="
-          Set-Location "${{ github.workspace }}\work\opendeck-youtube-background"
-          cargo test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 2. OpenDeck (frontend + Rust test + release build; NO shared CARGO_TARGET_DIR so build.rs nested cargo install never deadlocks)
+          $r = Invoke-LoggedStep -Repo "OpenDeck" -Phase "frontend build (npm)" -WorkDir "$ws\work\OpenDeck" -Command {
+            npm install --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { return }
+            npm run build
+          }
+          $results += $r
+          if (-not $r.Ok) {
+            $failures += $r
+          } else {
+            $r = Invoke-LoggedStep -Repo "OpenDeck" -Phase "cargo test --locked" -WorkDir "$ws\work\OpenDeck\src-tauri" -Command {
+              cargo test --locked
+            }
+            $results += $r
+            if (-not $r.Ok) { $failures += $r }
+
+            $r = Invoke-LoggedStep -Repo "OpenDeck" -Phase "cargo build --release --features custom-protocol" -WorkDir "$ws\work\OpenDeck\src-tauri" -Command {
+              cargo build --release --locked --features custom-protocol
+            }
+            $results += $r
+            if (-not $r.Ok) { $failures += $r }
+          }
+
+          # 3. opendeck-akp05 (patched against local work/rust)
+          $r = Invoke-LoggedStep -Repo "opendeck-akp05" -Phase "cargo test" -WorkDir "$ws\work\opendeck-akp05" -Command {
+            cargo test
+          }
+          $results += $r
+          if (-not $r.Ok) { $failures += $r }
+
+          $r = Invoke-LoggedStep -Repo "opendeck-akp05" -Phase "cargo build --release" -WorkDir "$ws\work\opendeck-akp05" -Command {
+            cargo build --release
+          }
+          $results += $r
+          if (-not $r.Ok) { $failures += $r }
+
+          # 4. opendeck-youtube-background
+          $r = Invoke-LoggedStep -Repo "opendeck-youtube-background" -Phase "cargo test" -WorkDir "$ws\work\opendeck-youtube-background" -Command {
+            cargo test
+          }
+          $results += $r
+          if (-not $r.Ok) { $failures += $r }
+
+          $r = Invoke-LoggedStep -Repo "opendeck-youtube-background" -Phase "cargo build --release" -WorkDir "$ws\work\opendeck-youtube-background" -Command {
+            cargo build --release
+          }
+          $results += $r
+          if (-not $r.Ok) { $failures += $r }
+
+          # Build rich GitHub Step Summary covering ALL 4 repositories
+          $summary = @()
+          $summary += "## Windows Release Build Report (fingerprint ``${{ needs.check.outputs.fingerprint }}``)"
+          $summary += ""
+          $summary += "| Repository | Step | Status | Summary |"
+          $summary += "| :--- | :--- | :--- | :--- |"
+          foreach ($item in $results) {
+            $icon = if ($item.Ok) { "✅ Pass" } else { "❌ Fail" }
+            $msg = ($item.Headline -replace '\|', '/')
+            $summary += "| **$($item.Repo)** | ``$($item.Phase)`` | $icon | $msg |"
+          }
+
+          if ($failures.Count -gt 0) {
+            $failedRepos = ($failures | Select-Object -ExpandProperty Repo -Unique) -join ", "
+            $summary += ""
+            $summary += "### Failed Repositories ($($failures.Count) failing step(s): $failedRepos)"
+            foreach ($f in $failures) {
+              $summary += ""
+              $summary += "#### ❌ $($f.Repo) — ``$($f.Phase)``"
+              $summary += "<details><summary>Error excerpt</summary>"
+              $summary += ""
+              $summary += '```text'
+              $summary += $f.Tail
+              $summary += '```'
+              $summary += "</details>"
+            }
+          }
+
+          $summaryText = $summary -join "`n"
+          $summaryText | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          # Open/update or close build-failure issue automatically
+          gh label create "build-failure" --repo "$env:GITHUB_REPOSITORY" --color "B60205" --description "Automated Windows build or test failed" 2>$null | Out-Null
+          $existingIssue = gh issue list --repo "$env:GITHUB_REPOSITORY" --label "build-failure" --state open --json number --jq '.[0].number // ""'
+
+          if ($failures.Count -gt 0) {
+            $failedRepos = ($failures | Select-Object -ExpandProperty Repo -Unique) -join ", "
+            $issueBody = "Automated Windows release build failed in: **$failedRepos**`n`n**Actions Run**: https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID`n`n$summaryText"
+            $issuePath = "$logDir\issue_body.md"
+            $issueBody | Set-Content -Encoding UTF8 $issuePath
+            if ($existingIssue) {
+              gh issue comment $existingIssue --repo "$env:GITHUB_REPOSITORY" --body-file $issuePath
+            } else {
+              gh issue create --repo "$env:GITHUB_REPOSITORY" --title "Build failure: $failedRepos" --label "build-failure" --body-file $issuePath
+            }
+            exit 1
+          } elseif ($existingIssue) {
+            gh issue close $existingIssue --repo "$env:GITHUB_REPOSITORY" --comment "All 4 repositories built and tested cleanly on fingerprint ``${{ needs.check.outputs.fingerprint }}``."
+          }
 
       - name: Package Windows bundle & BUILD_INFO.json
         id: package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $dist = "${{ github.workspace }}\dist"
+          $ws = "${{ github.workspace }}"
+          $dist = "$ws\dist"
           $bundle = "$dist\bundle"
           $akp05Dest = "$bundle\plugins\com.github.ambiso.opendeck-akp05.sdPlugin"
           $ytDest = "$bundle\plugins\com.penguinwokrs.youtubebackground.sdPlugin"
 
           New-Item -ItemType Directory -Force -Path $akp05Dest, $ytDest | Out-Null
 
-          $targetRel = "${{ github.workspace }}\work\target-cache\release"
-          Copy-Item "$targetRel\opendeck.exe" "$bundle\opendeck.exe"
+          Copy-Item "$ws\work\OpenDeck\src-tauri\target\release\opendeck.exe" "$bundle\opendeck.exe"
 
-          Copy-Item "$targetRel\opendeck-akp05.exe" "$akp05Dest\opendeck-akp05-win.exe"
-          Copy-Item "${{ github.workspace }}\work\opendeck-akp05\manifest.json" "$akp05Dest\"
-          Copy-Item "${{ github.workspace }}\work\opendeck-akp05\assets" "$akp05Dest\" -Recurse
+          Copy-Item "$ws\work\opendeck-akp05\target\release\opendeck-akp05.exe" "$akp05Dest\opendeck-akp05-win.exe"
+          Copy-Item "$ws\work\opendeck-akp05\manifest.json" "$akp05Dest\"
+          Copy-Item "$ws\work\opendeck-akp05\assets" "$akp05Dest\" -Recurse
 
-          Copy-Item "$targetRel\opendeck-youtube-background.exe" "$ytDest\opendeck-youtube-background-win.exe"
-          Copy-Item "${{ github.workspace }}\work\opendeck-youtube-background\manifest.json" "$ytDest\"
-          Copy-Item "${{ github.workspace }}\work\opendeck-youtube-background\assets" "$ytDest\" -Recurse
+          Copy-Item "$ws\work\opendeck-youtube-background\target\release\opendeck-youtube-background.exe" "$ytDest\opendeck-youtube-background-win.exe"
+          Copy-Item "$ws\work\opendeck-youtube-background\manifest.json" "$ytDest\"
+          Copy-Item "$ws\work\opendeck-youtube-background\assets" "$ytDest\" -Recurse
 
-          Copy-Item "${{ github.workspace }}\scripts\install.ps1" "$bundle\install.ps1"
+          Copy-Item "$ws\scripts\install.ps1" "$bundle\install.ps1"
 
           $buildDate = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
           $tag = "build-$buildDate-${{ needs.check.outputs.fingerprint }}"

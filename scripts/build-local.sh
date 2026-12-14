@@ -5,7 +5,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${OPENDECK_WORKSPACE_ROOT:-/home/owner/projects/github.com/penguinwokrs}"
 WIN_STAGE="/mnt/c/Users/owner/AppData/Local/Temp/opendeck-personal-stage"
 WIN_STAGE_DOS='C:\Users\owner\AppData\Local\Temp\opendeck-personal-stage'
-WIN_TARGET_DOS='C:\Users\owner\AppData\Local\Temp\opendeck-personal-target'
 
 echo "=== [1/5] Building OpenDeck frontend ==="
 (cd "$ROOT/OpenDeck" && npm run build)
@@ -32,10 +31,10 @@ p.write_text(text, encoding="utf-8")
 PY
 rsync -a --delete --exclude target "$ROOT/opendeck-youtube-background/" "$WIN_STAGE/opendeck-youtube-background/"
 
-echo "=== [3/5] Running Windows release builds (OpenDeck + akp05 + openaction + youtube-background) ==="
+echo "=== [3/5] Running Windows release builds (per-repo target dirs to avoid build.rs nested cargo lock) ==="
 powershell.exe -NoProfile -Command "
 \$ErrorActionPreference = 'Stop';
-\$env:CARGO_TARGET_DIR = '$WIN_TARGET_DOS';
+Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue;
 
 Set-Location '$WIN_STAGE_DOS\rust';
 cargo test --lib;
@@ -67,14 +66,14 @@ mkdir -p \
   "$BUNDLE/plugins/com.github.ambiso.opendeck-akp05.sdPlugin" \
   "$BUNDLE/plugins/com.penguinwokrs.youtubebackground.sdPlugin"
 
-cp "/mnt/c/Users/owner/AppData/Local/Temp/opendeck-personal-target/release/opendeck.exe" "$BUNDLE/opendeck.exe"
+cp "$WIN_STAGE/OpenDeck/src-tauri/target/release/opendeck.exe" "$BUNDLE/opendeck.exe"
 
-cp "/mnt/c/Users/owner/AppData/Local/Temp/opendeck-personal-target/release/opendeck-akp05.exe" \
+cp "$WIN_STAGE/opendeck-akp05/target/release/opendeck-akp05.exe" \
    "$BUNDLE/plugins/com.github.ambiso.opendeck-akp05.sdPlugin/opendeck-akp05-win.exe"
 cp "$ROOT/opendeck-akp05/manifest.json" "$BUNDLE/plugins/com.github.ambiso.opendeck-akp05.sdPlugin/"
 cp -r "$ROOT/opendeck-akp05/assets" "$BUNDLE/plugins/com.github.ambiso.opendeck-akp05.sdPlugin/"
 
-cp "/mnt/c/Users/owner/AppData/Local/Temp/opendeck-personal-target/release/opendeck-youtube-background.exe" \
+cp "$WIN_STAGE/opendeck-youtube-background/target/release/opendeck-youtube-background.exe" \
    "$BUNDLE/plugins/com.penguinwokrs.youtubebackground.sdPlugin/opendeck-youtube-background-win.exe"
 cp "$ROOT/opendeck-youtube-background/manifest.json" "$BUNDLE/plugins/com.penguinwokrs.youtubebackground.sdPlugin/"
 cp -r "$ROOT/opendeck-youtube-background/assets" "$BUNDLE/plugins/com.penguinwokrs.youtubebackground.sdPlugin/"
