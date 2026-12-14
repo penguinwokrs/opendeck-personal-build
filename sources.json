@@ -1,0 +1,24 @@
+{
+  "opendeck": {
+    "upstream_repo": "nekename/OpenDeck",
+    "upstream_branch": "main",
+    "fork_repo": "penguinwokrs/OpenDeck",
+    "fork_branch": "feat/ideal-compositor"
+  },
+  "openaction_rust": {
+    "upstream_repo": "OpenActionAPI/rust",
+    "upstream_branch": "main",
+    "fork_repo": "penguinwokrs/rust",
+    "fork_branch": "feat/binary-batch-and-transparency"
+  },
+  "akp05": {
+    "upstream_repo": "ambiso/opendeck-akp05",
+    "upstream_branch": "main",
+    "fork_repo": "penguinwokrs/opendeck-akp05",
+    "fork_branch": "feat/binary-batch-transport"
+  },
+  "youtube_background": {
+    "fork_repo": "penguinwokrs/opendeck-youtube-background",
+    "fork_branch": "main"
+  }
+}

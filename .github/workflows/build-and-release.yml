@@ -1,0 +1,424 @@
+name: Build & Release Personal OpenDeck Suite
+
+on:
+  schedule:
+    # Daily at 06:00 JST (21:00 UTC)
+    - cron: "0 21 * * *"
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Force build and release even when upstream and fork commits have not changed"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: personal-opendeck-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check upstream updates & rebase cleanly
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      fingerprint: ${{ steps.resolve.outputs.fingerprint }}
+      opendeck_upstream_sha: ${{ steps.resolve.outputs.opendeck_upstream_sha }}
+      opendeck_fork_sha: ${{ steps.resolve.outputs.opendeck_fork_sha }}
+      rust_upstream_sha: ${{ steps.resolve.outputs.rust_upstream_sha }}
+      rust_fork_sha: ${{ steps.resolve.outputs.rust_fork_sha }}
+      akp05_upstream_sha: ${{ steps.resolve.outputs.akp05_upstream_sha }}
+      akp05_fork_sha: ${{ steps.resolve.outputs.akp05_fork_sha }}
+      yt_fork_sha: ${{ steps.resolve.outputs.yt_fork_sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve latest upstream and fork SHAs
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          get_sha() {
+            gh api "repos/$1/commits/$2" --jq '.sha'
+          }
+
+          OPENDECK_UP_REPO=$(jq -r '.opendeck.upstream_repo' sources.json)
+          OPENDECK_UP_BR=$(jq -r '.opendeck.upstream_branch' sources.json)
+          OPENDECK_FK_REPO=$(jq -r '.opendeck.fork_repo' sources.json)
+          OPENDECK_FK_BR=$(jq -r '.opendeck.fork_branch' sources.json)
+
+          RUST_UP_REPO=$(jq -r '.openaction_rust.upstream_repo' sources.json)
+          RUST_UP_BR=$(jq -r '.openaction_rust.upstream_branch' sources.json)
+          RUST_FK_REPO=$(jq -r '.openaction_rust.fork_repo' sources.json)
+          RUST_FK_BR=$(jq -r '.openaction_rust.fork_branch' sources.json)
+
+          AKP05_UP_REPO=$(jq -r '.akp05.upstream_repo' sources.json)
+          AKP05_UP_BR=$(jq -r '.akp05.upstream_branch' sources.json)
+          AKP05_FK_REPO=$(jq -r '.akp05.fork_repo' sources.json)
+          AKP05_FK_BR=$(jq -r '.akp05.fork_branch' sources.json)
+
+          YT_FK_REPO=$(jq -r '.youtube_background.fork_repo' sources.json)
+          YT_FK_BR=$(jq -r '.youtube_background.fork_branch' sources.json)
+
+          OPENDECK_UP_SHA=$(get_sha "$OPENDECK_UP_REPO" "$OPENDECK_UP_BR")
+          OPENDECK_FK_SHA=$(get_sha "$OPENDECK_FK_REPO" "$OPENDECK_FK_BR")
+          RUST_UP_SHA=$(get_sha "$RUST_UP_REPO" "$RUST_UP_BR")
+          RUST_FK_SHA=$(get_sha "$RUST_FK_REPO" "$RUST_FK_BR")
+          AKP05_UP_SHA=$(get_sha "$AKP05_UP_REPO" "$AKP05_UP_BR")
+          AKP05_FK_SHA=$(get_sha "$AKP05_FK_REPO" "$AKP05_FK_BR")
+          YT_FK_SHA=$(get_sha "$YT_FK_REPO" "$YT_FK_BR")
+
+          FINGERPRINT=$(printf '%s\n' \
+            "$OPENDECK_UP_SHA" "$OPENDECK_FK_SHA" \
+            "$RUST_UP_SHA" "$RUST_FK_SHA" \
+            "$AKP05_UP_SHA" "$AKP05_FK_SHA" \
+            "$YT_FK_SHA" | sha256sum | cut -c1-12)
+
+          echo "Current fingerprint: $FINGERPRINT"
+
+          LAST_BODY=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')
+          SHOULD_BUILD="true"
+          if [ -n "$LAST_BODY" ] && [ "${{ inputs.force_release }}" != "true" ]; then
+            BODY=$(gh release view "$LAST_BODY" --repo "$GITHUB_REPOSITORY" --json body --jq '.body')
+            if echo "$BODY" | grep -q "fingerprint: \`$FINGERPRINT\`"; then
+              echo "Latest release ($LAST_BODY) already matches fingerprint $FINGERPRINT. Skipping build."
+              SHOULD_BUILD="false"
+            fi
+          fi
+
+          {
+            echo "should_build=$SHOULD_BUILD"
+            echo "fingerprint=$FINGERPRINT"
+            echo "opendeck_upstream_sha=$OPENDECK_UP_SHA"
+            echo "opendeck_fork_sha=$OPENDECK_FK_SHA"
+            echo "rust_upstream_sha=$RUST_UP_SHA"
+            echo "rust_fork_sha=$RUST_FK_SHA"
+            echo "akp05_upstream_sha=$AKP05_UP_SHA"
+            echo "akp05_fork_sha=$AKP05_FK_SHA"
+            echo "yt_fork_sha=$YT_FK_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Pre-flight ephemeral rebase check against upstream main
+        if: steps.resolve.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          CONFLICT_REPORT=""
+
+          check_rebase() {
+            local key="$1"
+            local up_sha="$2"
+            local fk_sha="$3"
+            local up_repo up_br fk_repo fk_br
+            up_repo=$(jq -r ".${key}.upstream_repo" sources.json)
+            up_br=$(jq -r ".${key}.upstream_branch" sources.json)
+            fk_repo=$(jq -r ".${key}.fork_repo" sources.json)
+            fk_br=$(jq -r ".${key}.fork_branch" sources.json)
+
+            if [ "$up_repo" = "$fk_repo" ] && [ "$up_br" = "$fk_br" ]; then
+              echo "[$key] Tracking upstream directly; rebase check skipped."
+              return 0
+            fi
+
+            local dir="/tmp/rebase-check-$key"
+            rm -rf "$dir"
+            git clone --branch "$fk_br" "https://github.com/${fk_repo}.git" "$dir"
+            git -C "$dir" checkout --detach "$fk_sha"
+            git -C "$dir" remote add upstream "https://github.com/${up_repo}.git"
+            git -C "$dir" fetch upstream "$up_br"
+
+            if git -C "$dir" merge-base --is-ancestor "$up_sha" HEAD; then
+              echo "[$key] Already includes upstream $up_sha cleanly."
+              return 0
+            fi
+
+            echo "[$key] Testing ephemeral rebase onto $up_repo@$up_sha..."
+            if ! git -C "$dir" rebase "$up_sha"; then
+              local files
+              files=$(git -C "$dir" diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')
+              CONFLICT_REPORT+=$'\n'"### ${key} (\`${fk_repo}@${fk_br}\` onto \`${up_repo}@${up_sha:0:7}\`)"$'\n'"Conflicting files:"$'\n'"${files}"$'\n'
+              git -C "$dir" rebase --abort || true
+            else
+              echo "[$key] Rebased cleanly onto $up_sha!"
+            fi
+          }
+
+          check_rebase "opendeck" "${{ steps.resolve.outputs.opendeck_upstream_sha }}" "${{ steps.resolve.outputs.opendeck_fork_sha }}"
+          check_rebase "openaction_rust" "${{ steps.resolve.outputs.rust_upstream_sha }}" "${{ steps.resolve.outputs.rust_fork_sha }}"
+          check_rebase "akp05" "${{ steps.resolve.outputs.akp05_upstream_sha }}" "${{ steps.resolve.outputs.akp05_fork_sha }}"
+
+          gh label create "upstream-conflict" --repo "$GITHUB_REPOSITORY" --color "D93F0B" --description "Upstream main conflicts with custom patches" 2>/dev/null || true
+          EXISTING_ISSUE=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "upstream-conflict" --state open --json number --jq '.[0].number // ""')
+
+          if [ -n "$CONFLICT_REPORT" ]; then
+            BODY=$(cat <<EOF
+          Automated upstream sync detected a rebase conflict (fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`).
+          ${CONFLICT_REPORT}
+          ### How to resolve locally
+          \`\`\`bash
+          ./scripts/sync-upstream.sh --push
+          \`\`\`
+          Once resolved and pushed, re-run **Build & Release Personal OpenDeck Suite** (or wait for the next scheduled run).
+          EOF
+          )
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue comment "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --body "$BODY"
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "Upstream rebase conflict detected" --label "upstream-conflict" --body "$BODY"
+            fi
+            echo "Rebase conflict detected; aborting before Windows build."
+            exit 1
+          elif [ -n "$EXISTING_ISSUE" ]; then
+            gh issue close "$EXISTING_ISSUE" --repo "$GITHUB_REPOSITORY" --comment "Upstream rebase succeeded cleanly on fingerprint \`${{ steps.resolve.outputs.fingerprint }}\`."
+          fi
+
+  build-windows:
+    name: Build & release Windows bundle
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout and rebase all 4 repositories onto latest upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p work
+
+          prepare_fork() {
+            local key="$1"
+            local out_dir="$2"
+            local up_sha="$3"
+            local fk_sha="$4"
+            local up_repo up_br fk_repo fk_br
+            up_repo=$(jq -r ".${key}.upstream_repo" sources.json)
+            up_br=$(jq -r ".${key}.upstream_branch" sources.json)
+            fk_repo=$(jq -r ".${key}.fork_repo" sources.json)
+            fk_br=$(jq -r ".${key}.fork_branch" sources.json)
+
+            git clone --branch "$fk_br" "https://github.com/${fk_repo}.git" "work/${out_dir}"
+            git -C "work/${out_dir}" checkout --detach "$fk_sha"
+            if [ "$up_repo" != "$fk_repo" ] || [ "$up_br" != "$fk_br" ]; then
+              git -C "work/${out_dir}" remote add upstream "https://github.com/${up_repo}.git"
+              git -C "work/${out_dir}" fetch upstream "$up_br"
+              if ! git -C "work/${out_dir}" merge-base --is-ancestor "$up_sha" HEAD; then
+                git -C "work/${out_dir}" rebase "$up_sha"
+              fi
+            fi
+          }
+
+          prepare_fork "openaction_rust" "rust" \
+            "${{ needs.check.outputs.rust_upstream_sha }}" \
+            "${{ needs.check.outputs.rust_fork_sha }}"
+
+          prepare_fork "opendeck" "OpenDeck" \
+            "${{ needs.check.outputs.opendeck_upstream_sha }}" \
+            "${{ needs.check.outputs.opendeck_fork_sha }}"
+
+          prepare_fork "akp05" "opendeck-akp05" \
+            "${{ needs.check.outputs.akp05_upstream_sha }}" \
+            "${{ needs.check.outputs.akp05_fork_sha }}"
+
+          YT_REPO=$(jq -r '.youtube_background.fork_repo' sources.json)
+          YT_BR=$(jq -r '.youtube_background.fork_branch' sources.json)
+          git clone --branch "$YT_BR" "https://github.com/${YT_REPO}.git" "work/opendeck-youtube-background"
+          git -C "work/opendeck-youtube-background" checkout --detach "${{ needs.check.outputs.yt_fork_sha }}"
+
+          # Wire opendeck-akp05 to the freshly rebased local openaction_rust checkout
+          python - work/opendeck-akp05/Cargo.toml <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          text = p.read_text(encoding="utf-8")
+          if re.search(r'^openaction\s*=\s*\{.*\}$', text, flags=re.M):
+              text = re.sub(r'^openaction\s*=\s*\{.*\}$', 'openaction = { path = "../rust" }', text, flags=re.M)
+          else:
+              text += '\n[patch.crates-io]\nopenaction = { path = "../rust" }\n'
+          p.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            work/target-cache
+          key: win-cargo-${{ hashFiles('work/OpenDeck/src-tauri/Cargo.lock', 'work/opendeck-akp05/Cargo.lock', 'work/rust/Cargo.toml', 'work/opendeck-youtube-background/Cargo.toml') }}
+          restore-keys: |
+            win-cargo-
+
+      - name: Build OpenDeck frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work/OpenDeck
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Test & build Rust binaries (Release)
+        shell: pwsh
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}\work\target-cache
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "=== Testing openaction (rust) ==="
+          Set-Location "${{ github.workspace }}\work\rust"
+          cargo test --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Testing & building OpenDeck (release + custom-protocol) ==="
+          Set-Location "${{ github.workspace }}\work\OpenDeck\src-tauri"
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --features custom-protocol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Testing & building opendeck-akp05 (release) ==="
+          Set-Location "${{ github.workspace }}\work\opendeck-akp05"
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "=== Testing & building opendeck-youtube-background (release) ==="
+          Set-Location "${{ github.workspace }}\work\opendeck-youtube-background"
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Windows bundle & BUILD_INFO.json
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "${{ github.workspace }}\dist"
+          $bundle = "$dist\bundle"
+          $akp05Dest = "$bundle\plugins\com.github.ambiso.opendeck-akp05.sdPlugin"
+          $ytDest = "$bundle\plugins\com.penguinwokrs.youtubebackground.sdPlugin"
+
+          New-Item -ItemType Directory -Force -Path $akp05Dest, $ytDest | Out-Null
+
+          $targetRel = "${{ github.workspace }}\work\target-cache\release"
+          Copy-Item "$targetRel\opendeck.exe" "$bundle\opendeck.exe"
+
+          Copy-Item "$targetRel\opendeck-akp05.exe" "$akp05Dest\opendeck-akp05-win.exe"
+          Copy-Item "${{ github.workspace }}\work\opendeck-akp05\manifest.json" "$akp05Dest\"
+          Copy-Item "${{ github.workspace }}\work\opendeck-akp05\assets" "$akp05Dest\" -Recurse
+
+          Copy-Item "$targetRel\opendeck-youtube-background.exe" "$ytDest\opendeck-youtube-background-win.exe"
+          Copy-Item "${{ github.workspace }}\work\opendeck-youtube-background\manifest.json" "$ytDest\"
+          Copy-Item "${{ github.workspace }}\work\opendeck-youtube-background\assets" "$ytDest\" -Recurse
+
+          Copy-Item "${{ github.workspace }}\scripts\install.ps1" "$bundle\install.ps1"
+
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyyMMdd")
+          $tag = "build-$buildDate-${{ needs.check.outputs.fingerprint }}"
+
+          $info = [ordered]@{
+            tag = $tag
+            built_at_utc = (Get-Date).ToUniversalTime().ToString("o")
+            fingerprint = "${{ needs.check.outputs.fingerprint }}"
+            opendeck = @{
+              upstream_sha = "${{ needs.check.outputs.opendeck_upstream_sha }}"
+              fork_sha = "${{ needs.check.outputs.opendeck_fork_sha }}"
+            }
+            openaction_rust = @{
+              upstream_sha = "${{ needs.check.outputs.rust_upstream_sha }}"
+              fork_sha = "${{ needs.check.outputs.rust_fork_sha }}"
+            }
+            akp05 = @{
+              upstream_sha = "${{ needs.check.outputs.akp05_upstream_sha }}"
+              fork_sha = "${{ needs.check.outputs.akp05_fork_sha }}"
+            }
+            youtube_background = @{
+              fork_sha = "${{ needs.check.outputs.yt_fork_sha }}"
+            }
+          }
+          $info | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "$bundle\BUILD_INFO.json"
+          Copy-Item "$bundle\BUILD_INFO.json" "$dist\BUILD_INFO.json"
+
+          $zipPath = "$dist\opendeck-personal-windows-x64.zip"
+          Compress-Archive -Path "$bundle\*" -DestinationPath $zipPath -Force
+
+          echo "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.package.outputs.tag }}"
+          $fp = "${{ needs.check.outputs.fingerprint }}"
+          $odUp = "${{ needs.check.outputs.opendeck_upstream_sha }}".Substring(0, 7)
+          $odFk = "${{ needs.check.outputs.opendeck_fork_sha }}".Substring(0, 7)
+          $rsUp = "${{ needs.check.outputs.rust_upstream_sha }}".Substring(0, 7)
+          $rsFk = "${{ needs.check.outputs.rust_fork_sha }}".Substring(0, 7)
+          $akUp = "${{ needs.check.outputs.akp05_upstream_sha }}".Substring(0, 7)
+          $akFk = "${{ needs.check.outputs.akp05_fork_sha }}".Substring(0, 7)
+          $ytFk = "${{ needs.check.outputs.yt_fork_sha }}".Substring(0, 7)
+
+          $notes = @"
+          Automated Windows x64 release build combining latest upstream ``main`` with custom patches.
+
+          fingerprint: ``$fp``
+
+          ### Included Revisions
+          | Component | Upstream (``main``) | Custom Branch |
+          | :--- | :--- | :--- |
+          | **OpenDeck** | [``$odUp``](https://github.com/nekename/OpenDeck/commit/${{ needs.check.outputs.opendeck_upstream_sha }}) | [``$odFk``](https://github.com/penguinwokrs/OpenDeck/commit/${{ needs.check.outputs.opendeck_fork_sha }}) |
+          | **OpenActionAPI/rust** | [``$rsUp``](https://github.com/OpenActionAPI/rust/commit/${{ needs.check.outputs.rust_upstream_sha }}) | [``$rsFk``](https://github.com/penguinwokrs/rust/commit/${{ needs.check.outputs.rust_fork_sha }}) |
+          | **opendeck-akp05** | [``$akUp``](https://github.com/ambiso/opendeck-akp05/commit/${{ needs.check.outputs.akp05_upstream_sha }}) | [``$akFk``](https://github.com/penguinwokrs/opendeck-akp05/commit/${{ needs.check.outputs.akp05_fork_sha }}) |
+          | **opendeck-youtube-background** | — | [``$ytFk``](https://github.com/penguinwokrs/opendeck-youtube-background/commit/${{ needs.check.outputs.yt_fork_sha }}) |
+
+          ### Install on Windows
+          1. Download and extract ``opendeck-personal-windows-x64.zip``
+          2. Run in PowerShell inside the extracted folder:
+          ``````powershell
+          powershell -ExecutionPolicy Bypass -File .\install.ps1
+          ``````
+          (Stops OpenDeck, backs up existing ``opendeck.exe`` once, updates ``opendeck.exe`` and both plugins while preserving plugin config files, and relaunches OpenDeck.)
+          "@
+
+          $notesPath = "${{ github.workspace }}\dist\RELEASE_NOTES.md"
+          $notes | Set-Content -Encoding UTF8 $notesPath
+
+          if (gh release view $tag --repo "$env:GITHUB_REPOSITORY" 2>$null) {
+            gh release upload $tag `
+              "${{ github.workspace }}\dist\opendeck-personal-windows-x64.zip" `
+              "${{ github.workspace }}\dist\BUILD_INFO.json" `
+              --clobber --repo "$env:GITHUB_REPOSITORY"
+            gh release edit $tag --notes-file $notesPath --repo "$env:GITHUB_REPOSITORY"
+          } else {
+            gh release create $tag `
+              "${{ github.workspace }}\dist\opendeck-personal-windows-x64.zip" `
+              "${{ github.workspace }}\dist\BUILD_INFO.json" `
+              --title "OpenDeck Personal ($tag)" `
+              --notes-file $notesPath `
+              --repo "$env:GITHUB_REPOSITORY"
+          }
